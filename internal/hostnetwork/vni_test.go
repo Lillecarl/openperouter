@@ -579,6 +579,75 @@ var _ = Describe("L2 VNI configuration", func() {
 		}, 30*time.Second, 1*time.Second).Should(Succeed())
 	})
 
+	It("should keep a host bridge of a non configured VNI that carries a port it did not add", func() {
+		inUse := hostBridgeName(200)
+		unused := hostBridgeName(201)
+		DeferCleanup(func() {
+			for _, name := range []string{inUse, unused} {
+				if l, err := netlink.LinkByName(name); err == nil {
+					Expect(netlink.LinkDel(l)).To(Succeed())
+				}
+			}
+		})
+		createLinuxBridge(inUse)
+		createLinuxBridge(unused)
+
+		bridge, err := netlink.LinkByName(inUse)
+		Expect(err).NotTo(HaveOccurred())
+		port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "testpodport", MasterIndex: bridge.Attrs().Index}}
+		Expect(netlink.LinkAdd(port)).To(Succeed())
+
+		Expect(RemoveNonConfiguredVNIs(ovsClient, testNSPath(), []VNIParams{})).To(Succeed())
+
+		checkLinkExists(Default, inUse)
+		checkLinkdeleted(Default, unused)
+		attached, err := netlink.LinkByName("testpodport")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(attached.Attrs().MasterIndex).To(Equal(bridge.Attrs().Index))
+	})
+
+	It("should remove only the host leg of a removed L2VNI whose bridge carries a port it did not add", func() {
+		params := L2VNIParams{
+			VNIParams: VNIParams{
+				VRF:       "testred",
+				TargetNS:  testNSPath(),
+				VTEPIP:    "192.170.0.9/32",
+				VNI:       102,
+				VXLanPort: new(int32(4789)),
+			},
+			HostMaster: &HostMaster{
+				AutoCreate: new(true),
+				Type:       BridgeLinkType,
+			},
+		}
+		hostBridge := hostBridgeName(params.VNI)
+		DeferCleanup(func() {
+			if l, err := netlink.LinkByName(hostBridge); err == nil {
+				Expect(netlink.LinkDel(l)).To(Succeed())
+			}
+		})
+
+		createVRFInNamespace(testNS, params.VRF)
+		cfg := newConfiguratorForTest(ovsClient)
+		Expect(cfg.SetupL2VNI(context.Background(), params)).To(Succeed())
+		Eventually(func(g Gomega) {
+			validateL2HostLeg(g, params)
+		}, 30*time.Second, 1*time.Second).Should(Succeed())
+
+		bridge, err := netlink.LinkByName(hostBridge)
+		Expect(err).NotTo(HaveOccurred())
+		port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "testpodport", MasterIndex: bridge.Attrs().Index}}
+		Expect(netlink.LinkAdd(port)).To(Succeed())
+
+		Expect(RemoveNonConfiguredVNIs(ovsClient, testNSPath(), []VNIParams{})).To(Succeed())
+
+		checkLinkdeleted(Default, vethNamesFromVNI(params.VNI).HostSide)
+		checkLinkExists(Default, hostBridge)
+		attached, err := netlink.LinkByName("testpodport")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(attached.Attrs().MasterIndex).To(Equal(bridge.Attrs().Index))
+	})
+
 	DescribeTable("should be idempotent",
 		func(params L2VNIParams) {
 			if params.VRF != "" {

@@ -368,7 +368,7 @@ func removeHostSideVNIs(vnis map[int32]bool, ovsClient *OVSClient) []error {
 	if err != nil {
 		return []error{fmt.Errorf("remove non configured vnis: failed to list links: %w", err)}
 	}
-	if err := deleteLinksForType(BridgeLinkType, vnis, hostLinks, vniFromHostBridgeName); err != nil {
+	if err := deleteHostBridges(vnis, hostLinks); err != nil {
 		failedDeletes = append(failedDeletes, fmt.Errorf("remove bridge links: %w", err))
 	}
 	if err := removeOVSBridgesForVNIs(context.Background(), ovsClient, vnis); err != nil {
@@ -421,6 +421,55 @@ func deleteLinksForType(linkType string, vnis map[int32]bool, links []netlink.Li
 	}
 
 	return errors.Join(deleteErrors...)
+}
+
+// deleteHostBridges deletes the host bridges of the VNIs that are not
+// configured, except a bridge with a port that is not one of our host legs.
+// Such a bridge is in use by someone else: the CNI bridge plugin creates
+// br-hs-<vni> for a pod that starts before its L2VNI exists. Deleting it
+// leaves that pod's veth without a master, and nothing ever reattaches it.
+func deleteHostBridges(vnis map[int32]bool, links []netlink.Link) error {
+	deleteErrors := []error{}
+	for _, l := range links {
+		if l.Type() != netlinkTypeFor(BridgeLinkType) {
+			continue
+		}
+		vni, err := vniFromHostBridgeName(l.Attrs().Name)
+		if errors.As(err, &NotRouterInterfaceError{}) {
+			continue
+		}
+		if err != nil {
+			deleteErrors = append(deleteErrors,
+				fmt.Errorf("remove non configured vnis: failed to get vni for bridge %s: %w", l.Attrs().Name, err))
+			continue
+		}
+		if vnis[vni] {
+			continue
+		}
+		if port, ok := foreignBridgePort(l, links); ok {
+			slog.Info("keeping the host bridge of a non configured vni, it has a port we did not add",
+				"bridge", l.Attrs().Name, "port", port)
+			continue
+		}
+		if err := netlink.LinkDel(l); err != nil {
+			deleteErrors = append(deleteErrors,
+				fmt.Errorf("remove non configured vnis: failed to delete bridge %s: %w", l.Attrs().Name, err))
+		}
+	}
+	return errors.Join(deleteErrors...)
+}
+
+func foreignBridgePort(bridge netlink.Link, links []netlink.Link) (string, bool) {
+	for _, l := range links {
+		if l.Attrs().MasterIndex != bridge.Attrs().Index {
+			continue
+		}
+		if strings.HasPrefix(l.Attrs().Name, HostEVPNPrefix) {
+			continue
+		}
+		return l.Attrs().Name, true
+	}
+	return "", false
 }
 
 // netlinkTypeFor maps API link type names to netlink link type names.
